@@ -1,5 +1,6 @@
 # Rust / Soroban
 target/
+test_snapshots/
 
 # Local Stellar CLI settings & secrets
 .soroban/
