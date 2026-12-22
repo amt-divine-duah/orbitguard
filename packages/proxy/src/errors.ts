@@ -1,3 +1,5 @@
+import { StrKey, type xdr } from "@stellar/stellar-sdk";
+
 export type GuardrailCode =
   | "INVALID_AMOUNT"
   | "AGENT_NOT_REGISTERED"
@@ -8,6 +10,8 @@ export type GuardrailCode =
   | "INSUFFICIENT_VAULT_BALANCE"
   | "OVERFLOW"
   | "TOO_MANY_MERCHANTS"
+  | "INVALID_RESOURCE"
+  | "TOKEN_TRANSFER_FAILED"
   | "UNKNOWN_CONTRACT_ERROR";
 
 export interface GuardrailInfo {
@@ -72,27 +76,35 @@ const ERROR_TABLE: Record<number, GuardrailInfo> = {
     label: "Allowlist Limit Reached",
     description: "Merchant allowlist exceeds the 64-address safety limit.",
   },
+  10: {
+    contractCode: 10,
+    code: "INVALID_RESOURCE",
+    label: "Invalid Resource ID",
+    description: "Resource identifier is empty or exceeds the 128-byte on-chain limit.",
+  },
+  11: {
+    contractCode: 11,
+    code: "TOKEN_TRANSFER_FAILED",
+    label: "Token Transfer Failed",
+    description: "Underlying SEP-41 token transfer rejected (e.g., missing trustline or frozen account).",
+  },
 };
 
 export class OrbitGuardBlockedError extends Error {
   public readonly info: GuardrailInfo;
   public readonly rawError: string;
+  public readonly txHash?: string;
 
-  constructor(info: GuardrailInfo, rawError: string) {
+  constructor(info: GuardrailInfo, rawError: string, txHash?: string) {
     super(`${info.label} (Soroban #${info.contractCode}): ${info.description}`);
     this.name = "OrbitGuardBlockedError";
     this.info = info;
     this.rawError = rawError;
+    this.txHash = txHash;
   }
 }
 
-/**
- * Extracts `Error(Contract, #N)` from a Soroban simulation/transaction error string.
- */
-export function parseContractError(rawError: string): GuardrailInfo | null {
-  const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/);
-  if (!match) return null;
-  const codeNum = Number(match[1]);
+function lookupCode(codeNum: number, rawError: string): GuardrailInfo {
   return (
     ERROR_TABLE[codeNum] ?? {
       contractCode: codeNum,
@@ -101,4 +113,53 @@ export function parseContractError(rawError: string): GuardrailInfo | null {
       description: rawError,
     }
   );
+}
+
+/**
+ * Extracts a typed `OrbitGuardError` from Soroban diagnostic events (preferred, scoped to
+ * `expectedContractId` so sub-contract SAC/token errors never spoof OrbitGuard codes)
+ * or falls back to parsing `Error(Contract, #N)` from raw error strings.
+ */
+export function parseContractError(
+  rawError: string,
+  expectedContractId?: string,
+  diagnosticEvents?: xdr.DiagnosticEvent[],
+): GuardrailInfo | null {
+  if (diagnosticEvents && diagnosticEvents.length > 0 && expectedContractId) {
+    // Walk newest-first to find the error emitted directly by OrbitGuardVault.
+    for (let i = diagnosticEvents.length - 1; i >= 0; i--) {
+      const ev = diagnosticEvents[i]?.event;
+      if (!ev || !ev.contractId || ev.body.type !== "v0") continue;
+      let cid: string;
+      try {
+        cid = StrKey.encodeContract(Buffer.from(ev.contractId.toXdrObject()));
+      } catch {
+        continue;
+      }
+      if (cid !== expectedContractId) continue;
+
+      for (const topic of ev.body.v0.topics) {
+        if (topic.type === "scvError" && topic.error.type === "sceContract") {
+          return lookupCode(topic.error.contractCode, rawError);
+        }
+      }
+    }
+
+    // If diagnostic events existed and showed a contract error from a DIFFERENT contract (e.g., SAC),
+    // report TOKEN_TRANSFER_FAILED instead of misattributing to OrbitGuard guardrails.
+    for (let i = diagnosticEvents.length - 1; i >= 0; i--) {
+      const ev = diagnosticEvents[i]?.event;
+      if (!ev || !ev.contractId || ev.body.type !== "v0") continue;
+      for (const topic of ev.body.v0.topics) {
+        if (topic.type === "scvError" && topic.error.type === "sceContract") {
+          return ERROR_TABLE[11];
+        }
+      }
+    }
+  }
+
+  // Fallback for raw simulation error strings when diagnostic events aren't attached.
+  const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/);
+  if (!match) return null;
+  return lookupCode(Number(match[1]), rawError);
 }

@@ -4,7 +4,8 @@ mod events;
 mod types;
 
 pub use events::{
-    AgentReactivated, AgentRevoked, PaymentApproved, PolicyUpdated, VaultFunded, VaultWithdrawn,
+    AgentReactivated, AgentRevoked, MerchantAllowed, MerchantRemoved, PaymentApproved,
+    PolicyUpdated, VaultFunded, VaultWithdrawn,
 };
 pub use types::{
     AgentPolicy, AgentStatus, DataKey, HourlyBucket, OrbitGuardError, PaymentReceipt, SpendWindow,
@@ -15,16 +16,23 @@ use soroban_sdk::{contract, contractimpl, token, Address, Env, String, Vec};
 
 /// Seconds in one hourly bucket (60 * 60).
 const BUCKET_SECONDS: u64 = 3_600;
-/// Number of hourly buckets in a rolling 24-hour spend window.
+/// Rolling window span in hours. Retaining `[current_hour - 24, current_hour]` (25 buckets)
+/// guarantees conservative >= 24h enforcement across clock-hour boundaries.
 const WINDOW_HOURS: u64 = 24;
 /// Upper bound on allowlisted merchants per agent to keep gas deterministic.
 const MAX_ALLOWED_MERCHANTS: u32 = 64;
+/// Maximum UTF-8 byte length for `resource_id` emitted on-chain.
+const MAX_RESOURCE_ID_LEN: u32 = 128;
 
-/// Soroban TTL maintenance constants (~5s/ledger -> 17,280 ledgers ≈ 1 day, 518,400 ≈ 30 days).
-const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
-const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
-const PERSISTENT_LIFETIME_THRESHOLD: u32 = 17_280;
-const PERSISTENT_BUMP_AMOUNT: u32 = 518_400;
+/// Soroban TTL maintenance constants (~5s/ledger).
+/// Note: `instance().extend_ttl()` also extends the ~20 KB contract WASM bytecode, so keeping
+/// the instance bump at ~3.5 days (renewed whenever < 1.75 days remain) avoids excessive rent
+/// fees under Testnet surge pricing while continuously extending active vaults.
+/// Small per-agent persistent entries (`Policy`, `SpendWindow`) bump to ~7 days (renewed < 3.5 days).
+const INSTANCE_LIFETIME_THRESHOLD: u32 = 30_240;
+const INSTANCE_BUMP_AMOUNT: u32 = 60_480;
+const PERSISTENT_LIFETIME_THRESHOLD: u32 = 60_480;
+const PERSISTENT_BUMP_AMOUNT: u32 = 120_960;
 
 /// OrbitGuard Vault & Policy Contract (Stellar Protocol 30 / Soroban SDK 30).
 ///
@@ -59,7 +67,9 @@ impl OrbitGuardVault {
 
         let token_client = get_token_client(&env);
         let vault_addr = env.current_contract_address();
-        token_client.transfer(&owner, &vault_addr, &amount);
+        if !matches!(token_client.try_transfer(&owner, &vault_addr, &amount), Ok(Ok(()))) {
+            return Err(OrbitGuardError::TokenTransferFailed);
+        }
 
         let new_balance = token_client.balance(&vault_addr);
         extend_instance_ttl(&env);
@@ -90,8 +100,10 @@ impl OrbitGuardVault {
             return Err(OrbitGuardError::InsufficientVaultBalance);
         }
 
-        token_client.transfer(&vault_addr, &to, &amount);
-        let new_balance = token_client.balance(&vault_addr);
+        if !matches!(token_client.try_transfer(&vault_addr, &to, &amount), Ok(Ok(()))) {
+            return Err(OrbitGuardError::TokenTransferFailed);
+        }
+        let new_balance = balance - amount;
         extend_instance_ttl(&env);
 
         VaultWithdrawn {
@@ -109,9 +121,9 @@ impl OrbitGuardVault {
     // Policy & Kill Switch Management (Owner-only)
     // -------------------------------------------------------------------------
 
-    /// Creates or updates the spending policy for `agent`.
+    /// Creates or replaces the complete spending policy for `agent`.
     ///
-    /// Enforces that `0 < max_per_tx <= daily_limit` and deduplicates `allowed_merchants`.
+    /// Enforces `0 < max_per_tx <= daily_limit` and deduplicates `allowed_merchants`.
     pub fn set_policy(
         env: Env,
         agent: Address,
@@ -138,6 +150,7 @@ impl OrbitGuardVault {
         };
 
         save_policy(&env, &agent, &policy);
+        bump_spend_window_ttl_if_present(&env, &agent);
         extend_instance_ttl(&env);
 
         PolicyUpdated {
@@ -152,7 +165,44 @@ impl OrbitGuardVault {
         Ok(())
     }
 
-    /// Adds a merchant to an existing agent's allowlist (no-op if already present).
+    /// Atomically updates only `max_per_tx` and `daily_limit` without touching
+    /// `active` (Kill Switch) or `allowed_merchants` (prevents read-modify-write races).
+    pub fn update_limits(
+        env: Env,
+        agent: Address,
+        max_per_tx: i128,
+        daily_limit: i128,
+    ) -> Result<(), OrbitGuardError> {
+        let owner = get_owner(&env);
+        owner.require_auth();
+
+        if max_per_tx <= 0 || daily_limit <= 0 || max_per_tx > daily_limit {
+            return Err(OrbitGuardError::InvalidAmount);
+        }
+
+        let mut policy = load_policy_mut(&env, &agent)?;
+        policy.max_per_tx = max_per_tx;
+        policy.daily_limit = daily_limit;
+        let merchant_count = policy.allowed_merchants.len();
+        let active = policy.active;
+
+        save_policy(&env, &agent, &policy);
+        bump_spend_window_ttl_if_present(&env, &agent);
+        extend_instance_ttl(&env);
+
+        PolicyUpdated {
+            agent,
+            max_per_tx,
+            daily_limit,
+            merchant_count,
+            active,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Adds a merchant to an existing agent's allowlist (no-op without event if already present).
     pub fn add_merchant(
         env: Env,
         agent: Address,
@@ -161,29 +211,32 @@ impl OrbitGuardVault {
         let owner = get_owner(&env);
         owner.require_auth();
 
-        let mut policy = load_policy(&env, &agent)?;
-        if !contains_address(&policy.allowed_merchants, &merchant) {
-            if policy.allowed_merchants.len() >= MAX_ALLOWED_MERCHANTS {
-                return Err(OrbitGuardError::TooManyMerchants);
-            }
-            policy.allowed_merchants.push_back(merchant);
-            save_policy(&env, &agent, &policy);
+        let mut policy = load_policy_mut(&env, &agent)?;
+        if contains_address(&policy.allowed_merchants, &merchant) {
+            extend_instance_ttl(&env);
+            return Ok(());
         }
+        if policy.allowed_merchants.len() >= MAX_ALLOWED_MERCHANTS {
+            return Err(OrbitGuardError::TooManyMerchants);
+        }
+
+        policy.allowed_merchants.push_back(merchant.clone());
+        let merchant_count = policy.allowed_merchants.len();
+        save_policy(&env, &agent, &policy);
         extend_instance_ttl(&env);
 
-        PolicyUpdated {
+        MerchantAllowed {
             agent,
-            max_per_tx: policy.max_per_tx,
-            daily_limit: policy.daily_limit,
-            merchant_count: policy.allowed_merchants.len(),
-            active: policy.active,
+            merchant,
+            merchant_count,
         }
         .publish(&env);
 
         Ok(())
     }
 
-    /// Removes a merchant from an existing agent's allowlist.
+    /// Removes a merchant from an existing agent's allowlist using O(1) swap-remove
+    /// (no-op without event if the merchant was not allowlisted).
     pub fn remove_merchant(
         env: Env,
         agent: Address,
@@ -192,23 +245,27 @@ impl OrbitGuardVault {
         let owner = get_owner(&env);
         owner.require_auth();
 
-        let mut policy = load_policy(&env, &agent)?;
-        let mut updated = Vec::new(&env);
-        for addr in policy.allowed_merchants.iter() {
-            if addr != merchant {
-                updated.push_back(addr);
-            }
+        let mut policy = load_policy_mut(&env, &agent)?;
+        let Some(idx) = find_address_index(&policy.allowed_merchants, &merchant) else {
+            extend_instance_ttl(&env);
+            return Ok(());
+        };
+
+        let last_idx = policy.allowed_merchants.len() - 1;
+        if idx != last_idx {
+            let last = policy.allowed_merchants.get(last_idx).unwrap();
+            policy.allowed_merchants.set(idx, last);
         }
-        policy.allowed_merchants = updated;
+        policy.allowed_merchants.pop_back();
+        let merchant_count = policy.allowed_merchants.len();
+
         save_policy(&env, &agent, &policy);
         extend_instance_ttl(&env);
 
-        PolicyUpdated {
+        MerchantRemoved {
             agent,
-            max_per_tx: policy.max_per_tx,
-            daily_limit: policy.daily_limit,
-            merchant_count: policy.allowed_merchants.len(),
-            active: policy.active,
+            merchant,
+            merchant_count,
         }
         .publish(&env);
 
@@ -220,7 +277,11 @@ impl OrbitGuardVault {
         let owner = get_owner(&env);
         owner.require_auth();
 
-        let mut policy = load_policy(&env, &agent)?;
+        let mut policy = load_policy_mut(&env, &agent)?;
+        if !policy.active {
+            extend_instance_ttl(&env);
+            return Ok(());
+        }
         policy.active = false;
         save_policy(&env, &agent, &policy);
         extend_instance_ttl(&env);
@@ -240,9 +301,14 @@ impl OrbitGuardVault {
         let owner = get_owner(&env);
         owner.require_auth();
 
-        let mut policy = load_policy(&env, &agent)?;
+        let mut policy = load_policy_mut(&env, &agent)?;
+        if policy.active {
+            extend_instance_ttl(&env);
+            return Ok(());
+        }
         policy.active = true;
         save_policy(&env, &agent, &policy);
+        bump_spend_window_ttl_if_present(&env, &agent);
         extend_instance_ttl(&env);
 
         AgentReactivated {
@@ -261,16 +327,16 @@ impl OrbitGuardVault {
 
     /// Executes a policy-checked payment from the vault to `merchant` on behalf of `agent`.
     ///
-    /// Guardrail check order:
+    /// Guardrail check order (cheap/policy-only checks run before loading `SpendWindow`):
     /// 1. `agent.require_auth()` (agent signs with its own restricted key)
-    /// 2. `amount > 0`
+    /// 2. `amount > 0` and `0 < resource_id.len() <= 128`
     /// 3. Policy exists & `policy.active == true` (Kill Switch check)
     /// 4. `merchant` is in `policy.allowed_merchants`
     /// 5. `amount <= policy.max_per_tx`
     /// 6. Rolling 24-hour `spent_24h + amount <= policy.daily_limit`
     /// 7. Vault balance `>= amount`
     ///
-    /// Follows Checks-Effects-Interactions: updates spend state before calling `token.transfer`.
+    /// Follows Checks-Effects-Interactions: updates spend state before calling `token.try_transfer`.
     pub fn pay(
         env: Env,
         agent: Address,
@@ -280,25 +346,38 @@ impl OrbitGuardVault {
     ) -> Result<PaymentReceipt, OrbitGuardError> {
         agent.require_auth();
 
+        if amount <= 0 {
+            return Err(OrbitGuardError::InvalidAmount);
+        }
+        if resource_id.is_empty() || resource_id.len() > MAX_RESOURCE_ID_LEN {
+            return Err(OrbitGuardError::InvalidResource);
+        }
+
+        // Load policy first and fail fast on revoked/disallowed/over-per-tx calls before touching SpendWindow.
+        let policy = load_policy_mut(&env, &agent)?;
+        validate_policy_static(&policy, &merchant, amount)?;
+
         let now = env.ledger().timestamp();
         let current_hour = now / BUCKET_SECONDS;
+        let window = load_spend_window_readonly(&env, &agent);
+        let (updated_buckets, new_spent_24h) =
+            prune_and_record(&env, &window.buckets, current_hour, amount)?;
 
-        let policy = load_policy(&env, &agent)?;
-        let window = load_spend_window(&env, &agent);
-        let (pruned_buckets, spent_before) = prune_and_sum(&env, &window.buckets, current_hour)?;
-
-        validate_payment(&env, &policy, &merchant, amount, spent_before)?;
-
-        let new_spent_24h = spent_before
-            .checked_add(amount)
-            .ok_or(OrbitGuardError::Overflow)?;
+        if new_spent_24h > policy.daily_limit {
+            return Err(OrbitGuardError::DailyLimitExceeded);
+        }
         let remaining_24h = policy
             .daily_limit
             .checked_sub(new_spent_24h)
             .ok_or(OrbitGuardError::Overflow)?;
 
-        // Effects: persist updated rolling 24h bucket and lifetime counters before external token call.
-        let updated_buckets = record_in_bucket(&env, pruned_buckets, current_hour, amount)?;
+        let token_client = get_token_client(&env);
+        let vault_addr = env.current_contract_address();
+        if token_client.balance(&vault_addr) < amount {
+            return Err(OrbitGuardError::InsufficientVaultBalance);
+        }
+
+        // Effects: persist updated rolling window & lifetime counters before external token call.
         let updated_window = SpendWindow {
             buckets: updated_buckets,
             total_spent_lifetime: window
@@ -313,10 +392,13 @@ impl OrbitGuardVault {
         save_spend_window(&env, &agent, &updated_window);
         extend_instance_ttl(&env);
 
-        // Interactions: settle payment from vault to merchant via SEP-41 token contract.
-        let token_client = get_token_client(&env);
-        let vault_addr = env.current_contract_address();
-        token_client.transfer(&vault_addr, &merchant, &amount);
+        // Interactions: settle via SEP-41 token contract; map any token error to TokenTransferFailed (#11).
+        if !matches!(
+            token_client.try_transfer(&vault_addr, &merchant, &amount),
+            Ok(Ok(()))
+        ) {
+            return Err(OrbitGuardError::TokenTransferFailed);
+        }
 
         PaymentApproved {
             agent: agent.clone(),
@@ -341,7 +423,7 @@ impl OrbitGuardVault {
     }
 
     // -------------------------------------------------------------------------
-    // Read-only Inspection Views (Dashboard & Proxy)
+    // Pure Read-Only Inspection Views (No Storage / TTL Mutations)
     // -------------------------------------------------------------------------
 
     /// Returns the vault's owner, token address, and current token balance.
@@ -356,17 +438,17 @@ impl OrbitGuardVault {
         }
     }
 
-    /// Returns the raw `AgentPolicy` configured for `agent`.
+    /// Returns the raw `AgentPolicy` configured for `agent` without mutating TTLs.
     pub fn get_policy(env: Env, agent: Address) -> Result<AgentPolicy, OrbitGuardError> {
-        load_policy(&env, &agent)
+        load_policy_readonly(&env, &agent)
     }
 
     /// Returns policy + live rolling 24-hour spend metrics + vault balance for `agent`.
     pub fn get_agent_status(env: Env, agent: Address) -> Result<AgentStatus, OrbitGuardError> {
-        let policy = load_policy(&env, &agent)?;
-        let window = load_spend_window(&env, &agent);
+        let policy = load_policy_readonly(&env, &agent)?;
+        let window = load_spend_window_readonly(&env, &agent);
         let current_hour = env.ledger().timestamp() / BUCKET_SECONDS;
-        let (_, spent_24h) = prune_and_sum(&env, &window.buckets, current_hour)?;
+        let spent_24h = sum_active_buckets(&window.buckets, current_hour)?;
         let remaining_24h = if spent_24h >= policy.daily_limit {
             0
         } else {
@@ -384,7 +466,7 @@ impl OrbitGuardVault {
         })
     }
 
-    /// Dry-run guardrail evaluator returning `Ok(())` if `pay` would succeed,
+    /// Pure dry-run guardrail evaluator returning `Ok(())` if `pay` would succeed,
     /// or the exact `OrbitGuardError` explaining why it would be blocked.
     pub fn can_pay(
         env: Env,
@@ -392,11 +474,27 @@ impl OrbitGuardVault {
         merchant: Address,
         amount: i128,
     ) -> Result<(), OrbitGuardError> {
-        let policy = load_policy(&env, &agent)?;
-        let window = load_spend_window(&env, &agent);
+        if amount <= 0 {
+            return Err(OrbitGuardError::InvalidAmount);
+        }
+        let policy = load_policy_readonly(&env, &agent)?;
+        validate_policy_static(&policy, &merchant, amount)?;
+
+        let window = load_spend_window_readonly(&env, &agent);
         let current_hour = env.ledger().timestamp() / BUCKET_SECONDS;
-        let (_, spent_24h) = prune_and_sum(&env, &window.buckets, current_hour)?;
-        validate_payment(&env, &policy, &merchant, amount, spent_24h)
+        let spent_24h = sum_active_buckets(&window.buckets, current_hour)?;
+        let projected = spent_24h
+            .checked_add(amount)
+            .ok_or(OrbitGuardError::Overflow)?;
+        if projected > policy.daily_limit {
+            return Err(OrbitGuardError::DailyLimitExceeded);
+        }
+
+        let vault_balance = get_token_client(&env).balance(&env.current_contract_address());
+        if vault_balance < amount {
+            return Err(OrbitGuardError::InsufficientVaultBalance);
+        }
+        Ok(())
     }
 }
 
@@ -428,7 +526,15 @@ fn extend_instance_ttl(env: &Env) {
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
-fn load_policy(env: &Env, agent: &Address) -> Result<AgentPolicy, OrbitGuardError> {
+fn load_policy_readonly(env: &Env, agent: &Address) -> Result<AgentPolicy, OrbitGuardError> {
+    let key = DataKey::Policy(agent.clone());
+    env.storage()
+        .persistent()
+        .get(&key)
+        .ok_or(OrbitGuardError::AgentNotRegistered)
+}
+
+fn load_policy_mut(env: &Env, agent: &Address) -> Result<AgentPolicy, OrbitGuardError> {
     let key = DataKey::Policy(agent.clone());
     let policy: AgentPolicy = env
         .storage()
@@ -449,19 +555,24 @@ fn save_policy(env: &Env, agent: &Address, policy: &AgentPolicy) {
         .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
 }
 
-fn load_spend_window(env: &Env, agent: &Address) -> SpendWindow {
+fn load_spend_window_readonly(env: &Env, agent: &Address) -> SpendWindow {
     let key = DataKey::SpendWindow(agent.clone());
-    if let Some(window) = env.storage().persistent().get::<DataKey, SpendWindow>(&key) {
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
-        window
-    } else {
-        SpendWindow {
+    env.storage()
+        .persistent()
+        .get::<DataKey, SpendWindow>(&key)
+        .unwrap_or_else(|| SpendWindow {
             buckets: Vec::new(env),
             total_spent_lifetime: 0,
             tx_count: 0,
-        }
+        })
+}
+
+fn bump_spend_window_ttl_if_present(env: &Env, agent: &Address) {
+    let key = DataKey::SpendWindow(agent.clone());
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
     }
 }
 
@@ -473,13 +584,17 @@ fn save_spend_window(env: &Env, agent: &Address, window: &SpendWindow) {
         .extend_ttl(&key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
 }
 
-fn contains_address(list: &Vec<Address>, target: &Address) -> bool {
-    for item in list.iter() {
+fn find_address_index(list: &Vec<Address>, target: &Address) -> Option<u32> {
+    for (idx, item) in list.iter().enumerate() {
         if item == *target {
-            return true;
+            return Some(idx as u32);
         }
     }
-    false
+    None
+}
+
+fn contains_address(list: &Vec<Address>, target: &Address) -> bool {
+    find_address_index(list, target).is_some()
 }
 
 fn dedupe_addresses(env: &Env, list: &Vec<Address>) -> Result<Vec<Address>, OrbitGuardError> {
@@ -495,68 +610,11 @@ fn dedupe_addresses(env: &Env, list: &Vec<Address>) -> Result<Vec<Address>, Orbi
     Ok(out)
 }
 
-/// Drops buckets older than `WINDOW_HOURS` (24h) and sums remaining spend.
-fn prune_and_sum(
-    env: &Env,
-    buckets: &Vec<HourlyBucket>,
-    current_hour: u64,
-) -> Result<(Vec<HourlyBucket>, i128), OrbitGuardError> {
-    let mut kept = Vec::new(env);
-    let mut sum: i128 = 0;
-
-    for bucket in buckets.iter() {
-        // Keep buckets whose hour_index falls within [current_hour - 23, current_hour].
-        if bucket.hour_index.saturating_add(WINDOW_HOURS) > current_hour {
-            sum = sum
-                .checked_add(bucket.amount)
-                .ok_or(OrbitGuardError::Overflow)?;
-            kept.push_back(bucket);
-        }
-    }
-
-    Ok((kept, sum))
-}
-
-fn record_in_bucket(
-    env: &Env,
-    buckets: Vec<HourlyBucket>,
-    current_hour: u64,
-    amount: i128,
-) -> Result<Vec<HourlyBucket>, OrbitGuardError> {
-    let mut out = Vec::new(env);
-    let mut merged = false;
-
-    for mut bucket in buckets.iter() {
-        if bucket.hour_index == current_hour {
-            bucket.amount = bucket
-                .amount
-                .checked_add(amount)
-                .ok_or(OrbitGuardError::Overflow)?;
-            merged = true;
-        }
-        out.push_back(bucket);
-    }
-
-    if !merged {
-        out.push_back(HourlyBucket {
-            hour_index: current_hour,
-            amount,
-        });
-    }
-
-    Ok(out)
-}
-
-fn validate_payment(
-    env: &Env,
+fn validate_policy_static(
     policy: &AgentPolicy,
     merchant: &Address,
     amount: i128,
-    spent_24h: i128,
 ) -> Result<(), OrbitGuardError> {
-    if amount <= 0 {
-        return Err(OrbitGuardError::InvalidAmount);
-    }
     if !policy.active {
         return Err(OrbitGuardError::AgentRevoked);
     }
@@ -566,19 +624,63 @@ fn validate_payment(
     if amount > policy.max_per_tx {
         return Err(OrbitGuardError::MaxPerTxExceeded);
     }
-    let projected = spent_24h
-        .checked_add(amount)
-        .ok_or(OrbitGuardError::Overflow)?;
-    if projected > policy.daily_limit {
-        return Err(OrbitGuardError::DailyLimitExceeded);
-    }
-
-    let vault_balance = get_token_client(env).balance(&env.current_contract_address());
-    if vault_balance < amount {
-        return Err(OrbitGuardError::InsufficientVaultBalance);
-    }
-
     Ok(())
+}
+
+/// Pure sum over active buckets in `[current_hour - 24, current_hour]` (conservative >= 24h window).
+fn sum_active_buckets(
+    buckets: &Vec<HourlyBucket>,
+    current_hour: u64,
+) -> Result<i128, OrbitGuardError> {
+    let mut sum: i128 = 0;
+    for bucket in buckets.iter() {
+        if bucket.hour_index.saturating_add(WINDOW_HOURS) >= current_hour {
+            sum = sum
+                .checked_add(bucket.amount)
+                .ok_or(OrbitGuardError::Overflow)?;
+        }
+    }
+    Ok(sum)
+}
+
+/// Single-pass prune + current-hour merge returning `(updated_buckets, new_spent_24h)`.
+/// Retains buckets where `hour_index + 24 >= current_hour` (at most 25 buckets) so an agent
+/// can never exceed `daily_limit` across any 86,400-second span.
+fn prune_and_record(
+    env: &Env,
+    buckets: &Vec<HourlyBucket>,
+    current_hour: u64,
+    amount: i128,
+) -> Result<(Vec<HourlyBucket>, i128), OrbitGuardError> {
+    let mut out = Vec::new(env);
+    let mut sum: i128 = 0;
+    let mut merged = false;
+
+    for mut bucket in buckets.iter() {
+        if bucket.hour_index.saturating_add(WINDOW_HOURS) >= current_hour {
+            if bucket.hour_index == current_hour {
+                bucket.amount = bucket
+                    .amount
+                    .checked_add(amount)
+                    .ok_or(OrbitGuardError::Overflow)?;
+                merged = true;
+            }
+            sum = sum
+                .checked_add(bucket.amount)
+                .ok_or(OrbitGuardError::Overflow)?;
+            out.push_back(bucket);
+        }
+    }
+
+    if !merged {
+        sum = sum.checked_add(amount).ok_or(OrbitGuardError::Overflow)?;
+        out.push_back(HourlyBucket {
+            hour_index: current_hour,
+            amount,
+        });
+    }
+
+    Ok((out, sum))
 }
 
 #[cfg(test)]

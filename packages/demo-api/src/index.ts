@@ -1,36 +1,36 @@
-import { existsSync, readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { resolve } from "node:path";
+import { StrKey, rpc, scValToNative } from "@stellar/stellar-sdk";
 
-/**
- * Loads root `.env` when running standalone without `scripts/dev.mjs`.
- */
-function loadRootEnv(): void {
-  const envPath = resolve(import.meta.dirname, "../../../.env");
-  if (!existsSync(envPath)) return;
-  for (const rawLine of readFileSync(envPath, "utf8").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq === -1) continue;
-    const key = line.slice(0, eq).trim();
-    const val = line.slice(eq + 1).trim();
-    if (!(key in process.env)) {
-      process.env[key] = val;
-    }
-  }
+// Load root `.env` only when started standalone without `scripts/dev.mjs`.
+const rootEnvPath = resolve(import.meta.dirname, "../../../.env");
+if (!process.env.ORBITGUARD_CONTRACT_ID && existsSync(rootEnvPath)) {
+  process.loadEnvFile(rootEnvPath);
 }
-
-loadRootEnv();
 
 const PORT = Number(process.env.DEMO_API_PORT ?? 4020);
 const RPC_URL = process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org";
-const CONTRACT_ID = process.env.ORBITGUARD_CONTRACT_ID ?? "";
-const TOKEN_ID = process.env.ORBITGUARD_TOKEN_ID ?? "";
+const CONTRACT_ID = (process.env.ORBITGUARD_CONTRACT_ID ?? "").trim();
+const TOKEN_ID = (process.env.ORBITGUARD_TOKEN_ID ?? "").trim();
 const TOKEN_SYMBOL = process.env.ORBITGUARD_TOKEN_SYMBOL ?? "XLM";
 const TOKEN_DECIMALS = Number(process.env.ORBITGUARD_TOKEN_DECIMALS ?? 7);
-const APPROVED_MERCHANT = process.env.APPROVED_MERCHANT_PUBLIC_KEY ?? "";
-const UNAPPROVED_MERCHANT = process.env.UNAPPROVED_MERCHANT_PUBLIC_KEY ?? "";
+const APPROVED_MERCHANT = (process.env.APPROVED_MERCHANT_PUBLIC_KEY ?? "").trim();
+const UNAPPROVED_MERCHANT = (process.env.UNAPPROVED_MERCHANT_PUBLIC_KEY ?? "").trim();
+
+const CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const TX_FRESHNESS_SECONDS = 5 * 60;    // 5 minutes
+const MAX_PENDING_CHALLENGES = 1_000;
+const MAX_REDEEMED_HASHES = 10_000;
+
+const rpcServer = new rpc.Server(RPC_URL);
+
+function tokensToStroops(whole: bigint, tenths: bigint = 0n): string {
+  const unit = 10n ** BigInt(TOKEN_DECIMALS);
+  const frac = TOKEN_DECIMALS >= 1 ? tenths * 10n ** BigInt(TOKEN_DECIMALS - 1) : 0n;
+  return (whole * unit + frac).toString();
+}
 
 interface PaidEndpoint {
   path: string;
@@ -51,9 +51,9 @@ const ENDPOINTS: Record<string, PaidEndpoint> = {
     description: "Real-time AI sentiment & funding-rate feed for Stellar DEX pairs.",
     merchant: APPROVED_MERCHANT,
     merchantLabel: "AlphaPulse Data (Approved)",
-    amountStroops: "25000000", // 2.5 XLM
+    amountStroops: tokensToStroops(2n, 5n), // 2.5 tokens
     amountDisplay: `2.50 ${TOKEN_SYMBOL}`,
-    expectedBehavior: "Approved merchant & under 5.0 cap -> settles on Testnet",
+    expectedBehavior: "Approved merchant & under per-tx cap -> settles on Testnet",
     payload: () => ({
       provider: "AlphaPulse Analytics",
       pair: "XLM/USDC",
@@ -69,7 +69,7 @@ const ENDPOINTS: Record<string, PaidEndpoint> = {
     description: "Unverified third-party endpoint NOT in the agent's on-chain allowlist.",
     merchant: UNAPPROVED_MERCHANT,
     merchantLabel: "ShadyData Scraper (Unapproved)",
-    amountStroops: "25000000", // 2.5 XLM
+    amountStroops: tokensToStroops(2n, 5n), // 2.5 tokens
     amountDisplay: `2.50 ${TOKEN_SYMBOL}`,
     expectedBehavior: "Blocked on-chain by MerchantNotAllowed (#4) unless allowlisted",
     payload: () => ({
@@ -85,7 +85,7 @@ const ENDPOINTS: Record<string, PaidEndpoint> = {
     description: "High-cost premium report (6.0 tokens) exceeding the default 5.0 per-tx cap.",
     merchant: APPROVED_MERCHANT,
     merchantLabel: "AlphaPulse Data (Approved)",
-    amountStroops: "60000000", // 6.0 XLM
+    amountStroops: tokensToStroops(6n, 0n), // 6.0 tokens
     amountDisplay: `6.00 ${TOKEN_SYMBOL}`,
     expectedBehavior: "Blocked on-chain by MaxPerTxExceeded (#5) under default 5.0 cap",
     payload: () => ({
@@ -98,82 +98,211 @@ const ENDPOINTS: Record<string, PaidEndpoint> = {
   },
 };
 
-/** Prevents replay of already-redeemed Stellar transaction hashes. */
-const redeemedTxHashes = new Set<string>();
+/**
+ * Single-use challenge nonces bound to a specific endpoint path (prevents cross-endpoint
+ * and pre-existing transaction replay).
+ */
+const activeChallenges = new Map<string, { path: string; expiresAt: number }>();
 
 /**
- * Verifies a submitted Stellar Testnet transaction hash directly via Soroban RPC.
+ * Case-normalized (`toLowerCase()`) redeemed & in-flight transaction hashes.
+ * Reserved synchronously BEFORE awaiting Soroban RPC to eliminate async TOCTOU races.
  */
-async function verifyTestnetTransaction(txHash: string): Promise<{ ok: boolean; ledger?: number; reason?: string }> {
-  if (!/^[a-fA-F0-9]{64}$/.test(txHash)) {
+const redeemedTxHashes = new Map<string, number>();
+
+function pruneExpiredState(nowMs: number): void {
+  for (const [resource, entry] of activeChallenges) {
+    if (entry.expiresAt <= nowMs) activeChallenges.delete(resource);
+  }
+  const hashExpiryCutoff = nowMs - TX_FRESHNESS_SECONDS * 2 * 1000;
+  for (const [hash, recordedAt] of redeemedTxHashes) {
+    if (recordedAt < hashExpiryCutoff) redeemedTxHashes.delete(hash);
+  }
+}
+
+function issueChallengeResource(path: string): string {
+  const now = Date.now();
+  pruneExpiredState(now);
+  if (activeChallenges.size >= MAX_PENDING_CHALLENGES) {
+    const oldestKey = activeChallenges.keys().next().value;
+    if (oldestKey) activeChallenges.delete(oldestKey);
+  }
+  const nonce = randomBytes(8).toString("hex");
+  const resource = `GET ${path}#${nonce}`;
+  activeChallenges.set(resource, { path, expiresAt: now + CHALLENGE_TTL_MS });
+  return resource;
+}
+
+interface VerifiedPayment {
+  ok: boolean;
+  ledger?: number;
+  agent?: string;
+  amount?: string;
+  resourceId?: string;
+  reason?: string;
+}
+
+/**
+ * Cryptographically verifies a Stellar Testnet x402 payment directly against Soroban RPC:
+ *  1. Normalizes hex case & reserves hash synchronously (blocks case-variation & TOCTOU replay).
+ *  2. Confirms tx status === SUCCESS and tx ledger close time is fresh.
+ *  3. Decodes `events.contractEventsXdr` and requires a `PaymentApproved` event emitted
+ *     specifically by `CONTRACT_ID` with matching `merchant`, `amount >= endpoint.amountStroops`,
+ *     and a valid unspent challenge `resource_id` issued for this exact endpoint.
+ */
+async function verifyTestnetPayment(
+  rawTxHash: string,
+  endpoint: PaidEndpoint,
+): Promise<VerifiedPayment> {
+  if (!CONTRACT_ID) {
+    return { ok: false, reason: "Server misconfigured: ORBITGUARD_CONTRACT_ID is unset" };
+  }
+  if (!/^[a-fA-F0-9]{64}$/.test(rawTxHash)) {
     return { ok: false, reason: "Invalid Stellar transaction hash format" };
   }
-  if (redeemedTxHashes.has(txHash)) {
-    return { ok: false, reason: "Transaction hash already redeemed (replay rejected)" };
-  }
 
+  const normalizedHash = rawTxHash.toLowerCase();
+  const nowMs = Date.now();
+  pruneExpiredState(nowMs);
+
+  // Synchronous reservation BEFORE any `await` closes concurrent TOCTOU replay.
+  if (redeemedTxHashes.has(normalizedHash)) {
+    return { ok: false, reason: "Transaction hash already redeemed or in flight (replay rejected)" };
+  }
+  if (redeemedTxHashes.size >= MAX_REDEEMED_HASHES) {
+    const oldest = redeemedTxHashes.keys().next().value;
+    if (oldest) redeemedTxHashes.delete(oldest);
+  }
+  redeemedTxHashes.set(normalizedHash, nowMs);
+
+  let verified = false;
   try {
-    const res = await fetch(RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getTransaction",
-        params: { hash: txHash },
-      }),
-    });
-    if (!res.ok) {
-      return { ok: false, reason: `Soroban RPC HTTP ${res.status}` };
-    }
-    const json = (await res.json()) as {
-      result?: { status?: string; ledger?: number };
-      error?: { message?: string };
-    };
-    if (json.error) {
-      return { ok: false, reason: json.error.message ?? "RPC error" };
-    }
-    if (json.result?.status !== "SUCCESS") {
+    const txResp = await Promise.race([
+      rpcServer.getTransaction(normalizedHash),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Soroban RPC getTransaction timed out")), 10_000),
+      ),
+    ]);
+
+    if (txResp.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
       return {
         ok: false,
-        reason: `Transaction status is ${json.result?.status ?? "UNKNOWN"} (expected SUCCESS)`,
+        reason: `Transaction status is ${txResp.status} (expected SUCCESS)`,
       };
     }
-    redeemedTxHashes.add(txHash);
-    return { ok: true, ledger: json.result.ledger };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof txResp.createdAt === "number" && nowSec - txResp.createdAt > TX_FRESHNESS_SECONDS) {
+      return {
+        ok: false,
+        reason: `Transaction is too old (${nowSec - txResp.createdAt}s > ${TX_FRESHNESS_SECONDS}s freshness window)`,
+      };
+    }
+
+    const expectedAmount = BigInt(endpoint.amountStroops);
+    const opEventLists = txResp.events?.contractEventsXdr ?? [];
+
+    for (const opEvents of opEventLists) {
+      for (const ev of opEvents) {
+        const rawContractId = ev.contractId;
+        if (!rawContractId) continue;
+
+        let emitterId: string;
+        try {
+          emitterId = StrKey.encodeContract(Buffer.from(rawContractId.toXdrObject()));
+        } catch {
+          continue;
+        }
+        if (emitterId !== CONTRACT_ID) continue;
+
+        if (ev.body.type !== "v0") continue;
+        const v0 = ev.body.v0;
+        const topics = v0.topics.map((t) => scValToNative(t));
+        if (
+          topics.length < 4 ||
+          topics[0] !== "orbitguard" ||
+          topics[1] !== "payment_approved"
+        ) {
+          continue;
+        }
+
+        const eventAgent = String(topics[2]);
+        const eventMerchant = String(topics[3]);
+        if (eventMerchant !== endpoint.merchant) {
+          return {
+            ok: false,
+            reason: `Payment merchant mismatch (paid ${eventMerchant}, expected ${endpoint.merchant})`,
+          };
+        }
+
+        const data = scValToNative(v0.data) as {
+          amount?: bigint | number | string;
+          resource_id?: string;
+        };
+        const paidAmount = BigInt(data?.amount ?? 0);
+        if (paidAmount < expectedAmount) {
+          return {
+            ok: false,
+            reason: `Insufficient payment amount (paid ${paidAmount}, required ${expectedAmount})`,
+          };
+        }
+
+        const resourceId = String(data?.resource_id ?? "");
+        const challenge = activeChallenges.get(resourceId);
+        if (!challenge || challenge.path !== endpoint.path || challenge.expiresAt <= Date.now()) {
+          return {
+            ok: false,
+            reason: `Payment resource_id ("${resourceId}") does not match an active challenge for ${endpoint.path}`,
+          };
+        }
+
+        // Consume single-use challenge nonce atomically
+        activeChallenges.delete(resourceId);
+        verified = true;
+        return {
+          ok: true,
+          ledger: txResp.ledger,
+          agent: eventAgent,
+          amount: paidAmount.toString(),
+          resourceId,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      reason: `No valid OrbitGuard PaymentApproved event from ${CONTRACT_ID} found in transaction`,
+    };
   } catch (err) {
     return {
       ok: false,
       reason: `RPC verification failed: ${err instanceof Error ? err.message : String(err)}`,
     };
+  } finally {
+    if (!verified) {
+      redeemedTxHashes.delete(normalizedHash);
+    }
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   res.writeHead(status, {
     "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, X-PAYMENT",
     ...extraHeaders,
   });
   res.end(JSON.stringify(body, null, 2));
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  if (req.method === "OPTIONS") {
-    res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, X-PAYMENT",
-    });
-    res.end();
-    return;
-  }
-
   const parsedUrl = new URL(req.url ?? "/", `http://127.0.0.1:${PORT}`);
   const pathname = parsedUrl.pathname;
 
-  if (pathname === "/health") {
+  if (req.method === "GET" && pathname === "/health") {
     sendJson(res, 200, {
       status: "ok",
       service: "@orbitguard/demo-api",
@@ -182,7 +311,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  if (pathname === "/api/catalog") {
+  if (req.method === "GET" && pathname === "/api/catalog") {
     sendJson(res, 200, {
       tokenSymbol: TOKEN_SYMBOL,
       tokenDecimals: TOKEN_DECIMALS,
@@ -192,15 +321,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   const endpoint = ENDPOINTS[pathname];
-  if (!endpoint) {
+  if (!endpoint || req.method !== "GET") {
     sendJson(res, 404, { error: "Not found", availableEndpoints: Object.keys(ENDPOINTS) });
     return;
   }
 
-  // Check for x402 payment proof header
   const paymentTxHash = (req.headers["x-payment"] as string | undefined)?.trim();
   if (!paymentTxHash) {
-    // Return HTTP 402 Payment Required with OrbitGuard / x402 terms
+    const resourceChallenge = issueChallengeResource(endpoint.path);
     const requirement = {
       x402Version: 1,
       scheme: "stellar-orbitguard",
@@ -213,7 +341,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       merchantName: endpoint.merchantLabel,
       amount: endpoint.amountStroops,
       amountDisplay: endpoint.amountDisplay,
-      resource: `GET ${endpoint.path}`,
+      resource: resourceChallenge,
       description: endpoint.description,
     };
     sendJson(res, 402, requirement, {
@@ -222,8 +350,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // Verify submitted Stellar Testnet transaction hash before serving paid data
-  const verification = await verifyTestnetTransaction(paymentTxHash);
+  const verification = await verifyTestnetPayment(paymentTxHash, endpoint);
   if (!verification.ok) {
     sendJson(res, 402, {
       error: "Payment verification failed",
@@ -238,13 +365,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     200,
     {
       paid: true,
-      txHash: paymentTxHash,
+      txHash: paymentTxHash.toLowerCase(),
       ledger: verification.ledger,
+      verifiedAgent: verification.agent,
+      verifiedAmount: verification.amount,
+      verifiedResource: verification.resourceId,
       endpoint: endpoint.path,
       data: endpoint.payload(),
     },
     {
-      "X-Payment-Response": `verified:${paymentTxHash}`,
+      "X-Payment-Response": `verified:${paymentTxHash.toLowerCase()}`,
     },
   );
 }
@@ -258,11 +388,11 @@ const server = createServer((req, res) => {
   });
 });
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.main) {
   server.listen(PORT, "127.0.0.1", () => {
     console.log(`[@orbitguard/demo-api] Listening on http://127.0.0.1:${PORT}`);
     console.log(`  • GET /api/market-sentiment   (2.50 ${TOKEN_SYMBOL} -> Approved Merchant)`);
     console.log(`  • GET /api/untrusted-scraper  (2.50 ${TOKEN_SYMBOL} -> Unapproved Merchant)`);
-    console.log(`  • GET /api/deep-research      (6.00 ${TOKEN_SYMBOL} -> Exceeds 5.0 per-tx cap)`);
+    console.log(`  • GET /api/deep-research      (6.00 ${TOKEN_SYMBOL} -> Exceeds per-tx cap)`);
   });
 }

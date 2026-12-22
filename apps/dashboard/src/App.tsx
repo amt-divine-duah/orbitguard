@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { DashboardState, DemoProgress, FirewallAuditEvent } from "./types";
 
 function shortAddr(addr: string): string {
@@ -23,6 +23,10 @@ function eventBadgeLabel(ev: FirewallAuditEvent): string {
   return "BLOCKED";
 }
 
+type IncomingStateFrame = Omit<DashboardState, "events"> & {
+  events?: FirewallAuditEvent[];
+};
+
 export function App() {
   const [state, setState] = useState<DashboardState | null>(null);
   const [connected, setConnected] = useState(false);
@@ -30,11 +34,11 @@ export function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [demoProgress, setDemoProgress] = useState<DemoProgress | null>(null);
 
-  // Editable policy inputs
+  // Editable policy inputs seeded once via ref (prevents SSE reconnect on first state frame)
   const [maxPerTxInput, setMaxPerTxInput] = useState("5.00");
   const [dailyLimitInput, setDailyLimitInput] = useState("10.00");
   const [customMerchant, setCustomMerchant] = useState("");
-  const [policyInitialized, setPolicyInitialized] = useState(false);
+  const policyInitializedRef = useRef(false);
 
   useEffect(() => {
     let closed = false;
@@ -48,12 +52,15 @@ export function App() {
     };
 
     es.addEventListener("state", (evt) => {
-      const next = JSON.parse((evt as MessageEvent).data) as DashboardState;
-      setState(next);
-      if (!policyInitialized) {
+      const next = JSON.parse((evt as MessageEvent).data) as IncomingStateFrame;
+      setState((prev) => ({
+        ...next,
+        events: next.events ?? prev?.events ?? [],
+      }));
+      if (!policyInitializedRef.current) {
         setMaxPerTxInput(next.agent.policy.maxPerTxDisplay);
         setDailyLimitInput(next.agent.policy.dailyLimitDisplay);
-        setPolicyInitialized(true);
+        policyInitializedRef.current = true;
       }
     });
 
@@ -86,23 +93,33 @@ export function App() {
       closed = true;
       es.close();
     };
-  }, [policyInitialized]);
+  }, []);
 
-  async function postAction(label: string, url: string, body?: unknown) {
+  async function postAction(label: string, url: string, body?: unknown): Promise<boolean> {
     setBusyAction(label);
     setErrorMsg(null);
     try {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: body ? JSON.stringify(body) : undefined,
+        body: JSON.stringify(body ?? {}),
       });
-      const data = (await res.json()) as { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || `Request failed (${res.status})`);
+      const text = await res.text();
+      let data: { error?: string } = {};
+      if (text) {
+        try {
+          data = JSON.parse(text) as { error?: string };
+        } catch {
+          data = { error: text.slice(0, 200) };
+        }
       }
+      if (!res.ok) {
+        throw new Error(data.error || `Request failed (HTTP ${res.status})`);
+      }
+      return true;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusyAction(null);
     }
@@ -110,16 +127,16 @@ export function App() {
 
   const spendPercent = useMemo(() => {
     if (!state) return 0;
-    const spent = Number(state.agent.spent24h);
-    const limit = Number(state.agent.policy.dailyLimit);
-    if (!limit) return 0;
-    return Math.min(100, Math.round((spent / limit) * 100));
+    const spent = BigInt(state.agent.spent24h);
+    const limit = BigInt(state.agent.policy.dailyLimit);
+    if (limit <= 0n) return 0;
+    const pct = Number((spent * 100n) / limit);
+    return Math.min(100, Math.max(0, pct));
   }, [state]);
 
   const symbol = state?.token.symbol ?? "XLM";
   const allowlistSet = new Set(state?.agent.policy.allowedMerchants ?? []);
 
-  // Merge known merchants + any custom allowlisted merchants
   const displayedMerchants = useMemo(() => {
     if (!state) return [];
     const known = state.identities.knownMerchants;
@@ -197,7 +214,6 @@ export function App() {
         </div>
       ) : (
         <>
-          {/* KPI Row */}
           <section className="kpi-grid">
             <div className="card">
               <div className="card-label">
@@ -291,9 +307,7 @@ export function App() {
             </div>
           </section>
 
-          {/* Main 2-column Workspace */}
           <section className="main-grid">
-            {/* Left Column: Controls & Test Bench */}
             <div className="stack">
               <div className="card">
                 <h2 className="section-title">Manual x402 Agent Test Bench</h2>
@@ -340,7 +354,10 @@ export function App() {
                   <div className="endpoint-row">
                     <div>
                       <div className="endpoint-name">GET /api/deep-research</div>
-                      <div className="endpoint-sub">6.00 {symbol} · Exceeds 5.00 Per-Tx Cap</div>
+                      <div className="endpoint-sub">
+                        6.00 {symbol} · Current Max/Tx: {state.agent.policy.maxPerTxDisplay}{" "}
+                        {symbol}
+                      </div>
                     </div>
                     <button
                       className="btn-secondary"
@@ -360,7 +377,8 @@ export function App() {
               <div className="card">
                 <h2 className="section-title">On-Chain Guardrails</h2>
                 <p className="section-desc">
-                  Enforced directly inside <code>OrbitGuardVault.pay()</code> on Stellar Testnet.
+                  Atomically updated via <code>update_limits()</code> without touching Kill Switch
+                  or allowlist.
                 </p>
                 <form
                   onSubmit={(e) => {
@@ -394,7 +412,7 @@ export function App() {
                     className="btn-secondary"
                     disabled={Boolean(busyAction) || isRunningDemo}
                   >
-                    {busyAction === "policy" ? "Updating On-Chain…" : "Update Policy On-Chain"}
+                    {busyAction === "policy" ? "Updating On-Chain…" : "Update Limits On-Chain"}
                   </button>
                 </form>
               </div>
@@ -445,11 +463,13 @@ export function App() {
                     void postAction("add-custom", "/api/control/merchants", {
                       action: "add",
                       address: customMerchant.trim(),
-                    }).then(() => setCustomMerchant(""));
+                    }).then((ok) => {
+                      if (ok) setCustomMerchant("");
+                    });
                   }}
                 >
                   <input
-                    placeholder="Add custom Stellar G... address"
+                    placeholder="Add custom Stellar G... or C... address"
                     value={customMerchant}
                     onChange={(e) => setCustomMerchant(e.target.value)}
                   />
@@ -485,7 +505,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Right Column: Live Audit & Transaction Feed */}
             <div className="card">
               <h2 className="section-title">
                 <span>Live Firewall &amp; Settlement Inspector</span>

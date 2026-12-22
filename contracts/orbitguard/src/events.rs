@@ -21,7 +21,7 @@ pub struct VaultWithdrawn {
     pub new_balance: i128,
 }
 
-/// Emitted whenever an agent's spend policy or allowlist is created or updated.
+/// Emitted whenever an agent's spend policy or limits are created or updated.
 #[contractevent(topics = ["orbitguard", "policy_updated"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PolicyUpdated {
@@ -31,6 +31,28 @@ pub struct PolicyUpdated {
     pub daily_limit: i128,
     pub merchant_count: u32,
     pub active: bool,
+}
+
+/// Emitted when a specific merchant is added to an agent's allowlist.
+#[contractevent(topics = ["orbitguard", "merchant_allowed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantAllowed {
+    #[topic]
+    pub agent: Address,
+    #[topic]
+    pub merchant: Address,
+    pub merchant_count: u32,
+}
+
+/// Emitted when a specific merchant is removed from an agent's allowlist.
+#[contractevent(topics = ["orbitguard", "merchant_removed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantRemoved {
+    #[topic]
+    pub agent: Address,
+    #[topic]
+    pub merchant: Address,
+    pub merchant_count: u32,
 }
 
 /// Emitted when the owner engages the instant on-chain Kill Switch for an agent.

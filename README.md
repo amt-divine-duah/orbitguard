@@ -19,8 +19,8 @@ OrbitGuard is the security and observability layer that lets developers safely g
 | Artifact | Value |
 |---|---|
 | **Network** | Stellar Testnet (Protocol 30 "Bell") |
-| **OrbitGuard Contract ID** | `CCFKK6NQU534JUOFPSVIOBVNBMRHW3L3UQRDTLMBHRNHVTKDWQ3YXEA6` |
-| **Stellar Expert** | https://stellar.expert/explorer/testnet/contract/CCFKK6NQU534JUOFPSVIOBVNBMRHW3L3UQRDTLMBHRNHVTKDWQ3YXEA6 |
+| **OrbitGuard Contract ID** | `CBIL55SYIDPVT22QPWUTNXIP4KY2WKIDPDAQSCBC6YAAJA57PMCNF7NO` |
+| **Stellar Expert** | https://stellar.expert/explorer/testnet/contract/CBIL55SYIDPVT22QPWUTNXIP4KY2WKIDPDAQSCBC6YAAJA57PMCNF7NO |
 | **Default Demo Token** | Native XLM SEP-41 SAC (`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`) — auto-funded via Friendbot with zero manual faucets |
 | **Testnet USDC Support** | Drop-in SEP-41 compatible: set `ORBITGUARD_TOKEN_ID=CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` |
 
@@ -29,7 +29,7 @@ OrbitGuard is the security and observability layer that lets developers safely g
 ## One-Command Run (For Judges)
 
 ### Prerequisites
-- **Node.js `>= 22.12`** (tested on Node `26.14.0` / npm `11.21.3`)
+- **Node.js `>= 22.18`** (tested on Node `26.14.0` / npm `11.21.3`)
 - **Rust (`stable` + `wasm32v1-none`)** & **Stellar CLI `30.x`** (only needed if deploying a fresh vault or rebuilding the contract)
 
 ### 1. Install, Deploy Fresh Testnet Vault & Launch Everything
@@ -104,22 +104,34 @@ npm run build            # Builds production dashboard bundle
 ## Using the Drop-In x402 SDK in Any AI Agent
 
 ```ts
-import { createOrbitGuardFetch, OrbitGuardStellarClient } from "@orbitguard/proxy";
+import { AgentStellarClient, createOrbitGuardFetch } from "@orbitguard/proxy";
 
+// Agent SDK holds ONLY `agentSecretKey` — never receives `OWNER_SECRET_KEY`
 const guardedFetch = createOrbitGuardFetch({
-  stellar: new OrbitGuardStellarClient(config),
+  stellar: new AgentStellarClient({
+    contractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+    agentSecretKey,
+  }),
+  expectedNetwork: "testnet",
+  expectedContractId: contractId,
+  expectedTokenId: tokenId,
   tokenSymbol: "XLM",
   tokenDecimals: 7,
   onEvent: (auditEvent) => console.log(auditEvent),
 });
 
-// Transparently handles HTTP 402 -> OrbitGuardVault.pay() -> X-PAYMENT retry
+// Transparently validates 402 terms -> OrbitGuardVault.pay() -> X-PAYMENT retry
 const { response, auditEvent } = await guardedFetch("http://127.0.0.1:4020/api/market-sentiment");
 ```
 
 ---
 
-## Security Notes
+## Security Architecture
 
-- The AI agent **never** receives `OWNER_SECRET_KEY`. It can only sign `pay(agent, merchant, amount, resource_id)` calls constrained by the on-chain contract.
-- `.env` is gitignored and written with `chmod 600` by `npm run setup:testnet`. Never commit real Mainnet keys.
+- **Strict key isolation:** `@orbitguard/proxy`'s public SDK entrypoint (`AgentStellarClient` + `createOrbitGuardFetch`) is side-effect-free and requires *only* `agentSecretKey` — it never loads `.env` or touches `OWNER_SECRET_KEY`. `scripts/dev.mjs` strips secret keys from `demo-api` and `dashboard`.
+- **Minimal agent gas wallet + Stellar Fee-Bump sponsorship:** `scripts/testnet-setup.mjs` provisions the Agent account via Owner `createAccount(5 XLM)` rather than Friendbot-funding it with 10,000 unguarded XLM, and `packages/proxy/src/server.ts` sponsors outer gas via Stellar **Fee-Bump Transactions** (`TransactionBuilder.buildFeeBumpTransaction`) without ever signing inner Soroban auth entries.
+- **Cryptographic x402 verification:** `packages/demo-api` issues single-use challenge nonces and decodes `PaymentApproved` XDR contract events emitted specifically by `ORBITGUARD_CONTRACT_ID` (verifying merchant, amount, nonce, freshness, and atomic case-normalized replay protection).
+- **Hardened local control plane:** `packages/proxy/src/server.ts` enforces Host/Origin allowlists, zero wildcard CORS, `Content-Type: application/json`, 16 KB body limits, SSE client caps, and an ephemeral per-session Bearer token injected automatically by Vite's same-origin proxy.
+- **On-chain contract safety:** Conservative 25-bucket rolling >= 24h window, atomic `update_limits()` (cannot overwrite Kill Switch or allowlist), `resource_id <= 128 B`, pure read-only views, and `chmod 0600` `.env` backups.

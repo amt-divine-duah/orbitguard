@@ -2,7 +2,7 @@ use soroban_sdk::{contracterror, contracttype, Address, String, Vec};
 
 /// Persistent and instance storage keys for the OrbitGuard Vault.
 ///
-/// - `Owner` and `Token` live in **instance storage** (small, contract-wide config).
+/// - `Owner` and `Token` live in **instance storage** (small, immutable contract config).
 /// - `Policy(agent)` and `SpendWindow(agent)` live in **persistent storage** so the
 ///   vault can scale across many agents without hitting instance size limits.
 #[contracttype]
@@ -18,7 +18,7 @@ pub enum DataKey {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentPolicy {
-    /// Maximum token amount (in smallest units, e.g. stroops / 1e-7 USDC) allowed in a single call.
+    /// Maximum token amount (in smallest units, e.g. stroops / 1e-7) allowed in a single call.
     pub max_per_tx: i128,
     /// Maximum cumulative token amount allowed within any rolling 24-hour window.
     pub daily_limit: i128,
@@ -28,10 +28,10 @@ pub struct AgentPolicy {
     pub active: bool,
 }
 
-/// A single 1-hour bucket inside an agent's rolling 24-hour spend tracker.
+/// A single 1-hour bucket inside an agent's conservative rolling 24-hour spend tracker.
 ///
-/// Bounding the window to 24 hourly buckets guarantees O(1) storage and compute
-/// even if an agent makes thousands of micro-payments per day.
+/// Retaining 25 hourly buckets (`[current_hour - 24, current_hour]`) guarantees O(1) storage
+/// and compute while ensuring an agent can NEVER exceed `daily_limit` inside any true 24h span.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HourlyBucket {
@@ -108,4 +108,8 @@ pub enum OrbitGuardError {
     Overflow = 8,
     /// Merchant allowlist exceeds the safety cap (64 addresses).
     TooManyMerchants = 9,
+    /// Resource identifier is empty or exceeds the 128-byte safety bound.
+    InvalidResource = 10,
+    /// Underlying SEP-41 token transfer failed (e.g. missing trustline or frozen account).
+    TokenTransferFailed = 11,
 }
