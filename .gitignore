@@ -1,0 +1,18 @@
+# Rust / Soroban
+target/
+
+# Local Stellar CLI settings & secrets
+.soroban/
+.stellar/
+.env
+.env.*
+!.env.example
+
+# Node / TypeScript / Vite
+node_modules/
+dist/
+*.tsbuildinfo
+*.log
+
+# OS / Editor
+.DS_Store
