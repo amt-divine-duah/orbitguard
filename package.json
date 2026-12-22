@@ -11,6 +11,8 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "setup:testnet": "node scripts/testnet-setup.mjs",
+    "dev": "node scripts/dev.mjs",
     "contract:build": "stellar contract build",
     "contract:test": "cargo test",
     "typecheck": "npm run typecheck --workspaces --if-present",

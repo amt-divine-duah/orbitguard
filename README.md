@@ -1,41 +1,125 @@
 # OrbitGuard — Agent Spend Firewall + Live Inspector on Stellar
 
-> *"Privacy.com + Datadog for AI Agents on Stellar."*
+> **"Privacy.com + Datadog for AI Agents on Stellar."**
 
 Built for **Stellar Hacks: Full Orbit** (Protocol 30 "Bell").
 
-OrbitGuard lets developers safely give AI agents USDC/XLM budgets on Stellar without handing over master private keys. Spending caps, rolling 24-hour limits, merchant allowlists, and an instant Kill Switch are enforced **on-chain** by a Soroban smart contract, paired with a drop-in x402 TypeScript proxy/SDK and a live Control & Inspector dashboard.
+OrbitGuard is the security and observability layer that lets developers safely give AI agents real budgets on Stellar **without ever handing over raw master private keys**. All spending guardrails are enforced **on-chain** inside a Soroban smart contract:
 
-## Monorepo Layout
+- **Per-transaction cap (`max_per_tx`)**
+- **Rolling 24-hour budget (`daily_limit`)** tracked in $O(1)$ bounded hourly buckets
+- **Merchant allowlist (`allowed_merchants`)** — payments to untrusted addresses revert on-chain
+- **Instant on-chain Kill Switch (`revoke_agent` / `reactivate_agent`)**
+- **Drop-in x402 TypeScript `fetch` wrapper** that intercepts HTTP `402 Payment Required`, settles through OrbitGuard on Stellar Testnet using *only* the agent's restricted key, attaches `X-PAYMENT: <txHash>`, and logs every approved or blocked attempt with exact Soroban error codes.
 
-- `contracts/orbitguard/` — Soroban Rust Vault & Policy smart contract (`soroban-sdk` 30)
-- `packages/proxy/` — TypeScript x402 Agent SDK & local proxy (`@stellar/stellar-sdk` 17)
-- `packages/demo-api/` — Local mock x402 paid APIs (approved & unapproved endpoints, zero external keys)
-- `apps/dashboard/` — React + Vite Control & Inspector UI
+---
 
-## Prerequisites
+## Live Stellar Testnet Deployment
 
-- Rust (`stable` + `wasm32v1-none` target)
-- Stellar CLI `30.x` (`stellar --version`)
-- Node.js `>=22.12` (tested on Node `26.14.0` / npm `11.21.3`)
+| Artifact | Value |
+|---|---|
+| **Network** | Stellar Testnet (Protocol 30 "Bell") |
+| **OrbitGuard Contract ID** | `CCFKK6NQU534JUOFPSVIOBVNBMRHW3L3UQRDTLMBHRNHVTKDWQ3YXEA6` |
+| **Stellar Expert** | https://stellar.expert/explorer/testnet/contract/CCFKK6NQU534JUOFPSVIOBVNBMRHW3L3UQRDTLMBHRNHVTKDWQ3YXEA6 |
+| **Default Demo Token** | Native XLM SEP-41 SAC (`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`) — auto-funded via Friendbot with zero manual faucets |
+| **Testnet USDC Support** | Drop-in SEP-41 compatible: set `ORBITGUARD_TOKEN_ID=CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` |
 
-## Quick Start
+---
+
+## One-Command Run (For Judges)
+
+### Prerequisites
+- **Node.js `>= 22.12`** (tested on Node `26.14.0` / npm `11.21.3`)
+- **Rust (`stable` + `wasm32v1-none`)** & **Stellar CLI `30.x`** (only needed if deploying a fresh vault or rebuilding the contract)
+
+### 1. Install, Deploy Fresh Testnet Vault & Launch Everything
 
 ```bash
-# Install workspace dependencies
 npm install
-
-# Build and test the Soroban contract
-npm run contract:build
-npm run contract:test
-
-# Typecheck and build JS/TS workspaces
-npm run typecheck
-npm run build
+npm run setup:testnet   # Funds 4 Testnet accounts via Friendbot, deploys contract, funds vault, sets policy
+npm run dev             # Starts Demo x402 API (:4020) + OrbitGuard Proxy (:4021) + Dashboard (:5173)
 ```
 
-## Stellar Testnet Reference
+Then open **http://127.0.0.1:5173** and click **▶ Run Demo Agent** to watch 5 live Stellar Testnet steps in ~25 seconds:
 
-- **Protocol:** 30 ("Bell")
-- **Testnet USDC (SEP-41):** `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`
-- **Testnet USDC Issuer:** `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`
+1. `GET /api/market-sentiment` (`2.50 XLM`, approved merchant) → **APPROVED & settled on Stellar Testnet** (`HTTP 200`, verified by `demo-api` via Soroban RPC)
+2. `GET /api/market-sentiment` (`2.50 XLM`, approved merchant) → **APPROVED & settled on Stellar Testnet** (`5.00 / 10.00 XLM` spent in rolling 24h window)
+3. `GET /api/untrusted-scraper` (`2.50 XLM`, unapproved merchant) → **BLOCKED on-chain** (`MerchantNotAllowed #4`)
+4. `GET /api/deep-research` (`6.00 XLM`, exceeds `5.00 XLM` per-tx cap) → **BLOCKED on-chain** (`MaxPerTxExceeded #5`)
+5. **Kill Switch engaged** (`revoke_agent()` settled on Testnet) → retry `/api/market-sentiment` **BLOCKED on-chain** (`AgentRevoked #3`)
+
+---
+
+## Architecture
+
+```text
+┌───────────────────┐     HTTP 402 + terms     ┌──────────────────────────────┐
+│  AI Agent / Demo  │ ◄──────────────────────► │  packages/demo-api (:4020)   │
+│  (uses drop-in    │  retries w/ X-PAYMENT    │  Verifies txHash on Soroban  │
+│  orbitGuardFetch) │                          │  RPC before serving data     │
+└────────┬──────────┘                          └──────────────────────────────┘
+         │ signs pay() with restricted Agent key ONLY
+         ▼
+┌──────────────────────────────┐     SSE live feed + Owner Controls     ┌──────────────────────────────┐
+│  packages/proxy (:4021)      │ ◄────────────────────────────────────► │  apps/dashboard (:5173)      │
+│  x402 SDK + Telemetry Server │                                        │  Kill Switch, Allowlist,     │
+└────────┬─────────────────────┘                                        │  Budget Gauge & Tx Inspector │
+         │ Soroban RPC (Protocol 30)                                    └──────────────────────────────┘
+         ▼
+┌──────────────────────────────────────────────────────────┐
+│  contracts/orbitguard (Soroban Rust Vault & Policy)      │
+│  • Atomic __constructor(owner, token)                    │
+│  • Checks-Effects-Interactions on pay()                  │
+│  • O(1) 24-bucket rolling spend window                   │
+│  • Typed OrbitGuardError (#1-#9) + #[contractevent]s     │
+└──────────────────────────────────────────────────────────┘
+```
+
+### Monorepo Layout
+
+- `contracts/orbitguard/` — Soroban Rust Vault & Policy smart contract (`soroban-sdk = "30"`)
+  - `src/lib.rs` — Vault treasury, policy guardrails, rolling 24h spend window, and `pay()` execution
+  - `src/types.rs` — Storage keys, policies, hourly buckets, receipts, and typed `OrbitGuardError` codes
+  - `src/events.rs` — Protocol 30 `#[contractevent]` definitions (`PaymentApproved`, `PolicyUpdated`, `AgentRevoked`, etc.)
+  - `src/test.rs` — 8 host-side unit tests covering auth, rolling window expiry, allowlists, Kill Switch, and XDR event emission
+- `packages/proxy/` — `@orbitguard/proxy`: reusable `createOrbitGuardFetch()` x402 wrapper, typed `@stellar/stellar-sdk` client, and local Control/SSE Telemetry API
+- `packages/demo-api/` — `@orbitguard/demo-api`: zero-dependency paid x402 API server with real Stellar Testnet RPC payment verification & replay protection
+- `apps/dashboard/` — `@orbitguard/dashboard`: React 19 + Vite 8 Control & Inspector UI
+- `scripts/testnet-setup.mjs` — Automated Friendbot + contract deploy + vault funding + policy setup
+- `scripts/dev.mjs` — Zero-dependency one-command multi-service launcher
+
+---
+
+## Contract Build & Tests
+
+```bash
+npm run contract:test    # Runs 8 Soroban Rust unit tests (cargo test)
+npm run contract:build   # Compiles Protocol 30 WASM (stellar contract build)
+npm run typecheck        # Typechecks all TypeScript workspaces
+npm run build            # Builds production dashboard bundle
+```
+
+---
+
+## Using the Drop-In x402 SDK in Any AI Agent
+
+```ts
+import { createOrbitGuardFetch, OrbitGuardStellarClient } from "@orbitguard/proxy";
+
+const guardedFetch = createOrbitGuardFetch({
+  stellar: new OrbitGuardStellarClient(config),
+  tokenSymbol: "XLM",
+  tokenDecimals: 7,
+  onEvent: (auditEvent) => console.log(auditEvent),
+});
+
+// Transparently handles HTTP 402 -> OrbitGuardVault.pay() -> X-PAYMENT retry
+const { response, auditEvent } = await guardedFetch("http://127.0.0.1:4020/api/market-sentiment");
+```
+
+---
+
+## Security Notes
+
+- The AI agent **never** receives `OWNER_SECRET_KEY`. It can only sign `pay(agent, merchant, amount, resource_id)` calls constrained by the on-chain contract.
+- `.env` is gitignored and written with `chmod 600` by `npm run setup:testnet`. Never commit real Mainnet keys.
