@@ -6,10 +6,12 @@
   "main": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./server": "./src/server.ts"
+    "./server": "./src/server.ts",
+    "./mcp": "./src/mcp.ts"
   },
   "scripts": {
     "dev": "node src/server.ts",
+    "mcp": "node src/mcp.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {

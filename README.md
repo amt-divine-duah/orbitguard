@@ -128,6 +128,38 @@ const { response, auditEvent } = await guardedFetch("http://127.0.0.1:4020/api/m
 
 ---
 
+## Using the OrbitGuard MCP Server (Claude Desktop / Cursor / T3 Code)
+
+OrbitGuard ships with a zero-dependency **Model Context Protocol (MCP)** stdio server ([packages/proxy/src/mcp.ts](packages/proxy/src/mcp.ts)) that holds **only** `AGENT_SECRET_KEY` (it explicitly deletes `OWNER_SECRET_KEY` and exposes no owner controls).
+
+### Exposed MCP Tools
+- `orbitguard_budget_status` — Live on-chain vault balance, limits, rolling 24h spend, allowlist, and Kill Switch status (free read-only simulation).
+- `orbitguard_check_payment` — Pure dry-run `can_pay(agent, merchant, amount)` returning allow/block + exact Soroban guardrail code before paying.
+- `orbitguard_paid_fetch` — Policy-guarded HTTP `fetch` that intercepts HTTP `402`, settles on Stellar via `OrbitGuardVault.pay()`, retries with `X-PAYMENT`, and returns the API payload + Stellar Expert tx link (or block reason).
+
+### Run Standalone
+```bash
+npm run mcp
+```
+
+### MCP Client Config Example
+```json
+{
+  "mcpServers": {
+    "orbitguard": {
+      "command": "node",
+      "args": ["/path/to/orbitguard/packages/proxy/src/mcp.ts"],
+      "env": {
+        "ORBITGUARD_CONTRACT_ID": "CBIL55SYIDPVT22QPWUTNXIP4KY2WKIDPDAQSCBC6YAAJA57PMCNF7NO",
+        "AGENT_SECRET_KEY": "S..."
+      }
+    }
+  }
+}
+```
+
+---
+
 ## Security Architecture
 
 - **Strict key isolation:** `@orbitguard/proxy`'s public SDK entrypoint (`AgentStellarClient` + `createOrbitGuardFetch`) is side-effect-free and requires *only* `agentSecretKey` — it never loads `.env` or touches `OWNER_SECRET_KEY`. `scripts/dev.mjs` strips secret keys from `demo-api` and `dashboard`.

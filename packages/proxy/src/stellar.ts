@@ -337,6 +337,32 @@ class BaseOrbitGuardClient {
       vaultBalance: BigInt(raw.vault_balance).toString(),
     };
   }
+
+  async canPay(
+    agentPublicKey: string,
+    merchantPublicKey: string,
+    amountStroops: bigint,
+  ): Promise<{ allowed: true } | { allowed: false; code: string; contractCode: number; label: string; reason: string }> {
+    try {
+      await this.simulateRead<void>("can_pay", [
+        new Address(agentPublicKey).toScVal(),
+        new Address(merchantPublicKey).toScVal(),
+        nativeToScVal(amountStroops, { type: "i128" }),
+      ]);
+      return { allowed: true };
+    } catch (err) {
+      if (err instanceof OrbitGuardBlockedError) {
+        return {
+          allowed: false,
+          code: err.info.code,
+          contractCode: err.info.contractCode,
+          label: err.info.label,
+          reason: err.info.description,
+        };
+      }
+      throw err;
+    }
+  }
 }
 
 /**
@@ -370,6 +396,10 @@ export class AgentStellarClient extends BaseOrbitGuardClient {
 
   async getMyStatus(): Promise<AgentStatusView> {
     return this.getAgentStatus(this.agentKeypair.publicKey());
+  }
+
+  async canIPay(merchantPublicKey: string, amountStroops: bigint) {
+    return this.canPay(this.agentKeypair.publicKey(), merchantPublicKey, amountStroops);
   }
 
   async payAsAgent(

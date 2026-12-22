@@ -19,7 +19,8 @@
     "build": "npm run build --workspaces --if-present",
     "dev:demo-api": "npm run dev --workspace=@orbitguard/demo-api",
     "dev:proxy": "npm run dev --workspace=@orbitguard/proxy",
-    "dev:dashboard": "npm run dev --workspace=@orbitguard/dashboard"
+    "dev:dashboard": "npm run dev --workspace=@orbitguard/dashboard",
+    "mcp": "node packages/proxy/src/mcp.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
