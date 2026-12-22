@@ -7,6 +7,7 @@ const controlToken = process.env.ORBITGUARD_CONTROL_TOKEN ?? "";
 export default defineConfig({
   plugins: [react()],
   server: {
+    host: "127.0.0.1",
     port: Number(process.env.DASHBOARD_PORT ?? 5173),
     proxy: {
       "/api": {
