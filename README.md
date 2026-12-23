@@ -1,112 +1,108 @@
-# OrbitGuard — Agent Spend Firewall + Live Inspector on Stellar
+# OrbitGuard: Agent Spend Firewall and Live Inspector on Stellar
 
-> **"Privacy.com + Datadog for AI Agents on Stellar."**
+> Privacy.com + Datadog for AI Agents on Stellar (Protocol 30 "Bell").
 
-Built for **Stellar Hacks: Full Orbit** (Protocol 30 "Bell").
+Built for **Stellar Hacks: Full Orbit**.
 
-OrbitGuard is the security and observability layer that lets developers safely give AI agents real budgets on Stellar **without ever handing over raw master private keys**. All spending guardrails are enforced **on-chain** inside a Soroban smart contract:
+AI agents are starting to pay for APIs, data feeds, and compute using HTTP 402 (x402). Today, most demos either hand the agent a raw funded private key (one prompt injection drains the wallet) or wrap an off-chain paywall around a normal wallet.
 
-- **Per-transaction cap (`max_per_tx`)**
-- **Rolling 24-hour budget (`daily_limit`)** tracked in $O(1)$ bounded hourly buckets
-- **Merchant allowlist (`allowed_merchants`)** — payments to untrusted addresses revert on-chain
-- **Instant on-chain Kill Switch (`revoke_agent` / `reactivate_agent`)**
-- **Drop-in x402 TypeScript `fetch` wrapper** that intercepts HTTP `402 Payment Required`, settles through OrbitGuard on Stellar Testnet using *only* the agent's restricted key, attaches `X-PAYMENT: <txHash>`, and logs every approved or blocked attempt with exact Soroban error codes.
+**OrbitGuard is the on-chain spend firewall and live telemetry layer.** You deposit funds into a Soroban smart contract vault, assign an AI agent its own restricted keypair, and enforce hard rules directly on Stellar:
+
+- **Per-transaction cap (`max_per_tx`)** blocks oversized single calls on-chain.
+- **Conservative rolling 24-hour cap (`daily_limit`)** tracks spend across 25 hourly buckets so an agent can never double-spend across an hour boundary.
+- **Merchant allowlist (`allowed_merchants`)** reverts payments to untrusted addresses before any tokens move.
+- **Instant on-chain Kill Switch (`revoke_agent` / `reactivate_agent`)** freezes a misbehaving agent in one ledger.
+- **Atomic limit updates (`update_limits`)** change spending caps without ever risking a concurrent Kill Switch overwrite.
+- **Drop-in x402 TypeScript SDK + zero-dependency MCP server** so any AI agent (Claude Desktop, Cursor, or custom code) can pay for APIs without ever touching `OWNER_SECRET_KEY`.
+
+![OrbitGuard Control and Live Firewall Inspector Dashboard](docs/screenshots/dashboard-live.png)
 
 ---
 
-## Live Stellar Testnet Deployment
+## Live Stellar Testnet deployment
+
+Every guardrail and transaction in OrbitGuard runs live on Stellar Testnet (Protocol 30).
 
 | Artifact | Value |
 |---|---|
 | **Network** | Stellar Testnet (Protocol 30 "Bell") |
-| **OrbitGuard Contract ID** | `CBIL55SYIDPVT22QPWUTNXIP4KY2WKIDPDAQSCBC6YAAJA57PMCNF7NO` |
-| **Stellar Expert** | https://stellar.expert/explorer/testnet/contract/CBIL55SYIDPVT22QPWUTNXIP4KY2WKIDPDAQSCBC6YAAJA57PMCNF7NO |
-| **Default Demo Token** | Native XLM SEP-41 SAC (`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`) — auto-funded via Friendbot with zero manual faucets |
-| **Testnet USDC Support** | Drop-in SEP-41 compatible: set `ORBITGUARD_TOKEN_ID=CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` |
+| **Vault Contract ID** | `CBIL55SYIDPVT22QPWUTNXIP4KY2WKIDPDAQSCBC6YAAJA57PMCNF7NO` |
+| **Stellar Expert (Contract)** | https://stellar.expert/explorer/testnet/contract/CBIL55SYIDPVT22QPWUTNXIP4KY2WKIDPDAQSCBC6YAAJA57PMCNF7NO |
+| **Sample Settled x402 Tx** | [`282d3e0462…e0feb8`](https://stellar.expert/explorer/testnet/tx/282d3e046230a20b8cca10a4644e02221aed6f2a67a2ebf409a3ca226ae0feb8) (ledger `#6387739`, settled via standalone MCP server) |
+| **Default Demo Token** | Native XLM SEP-41 SAC (`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`) for zero-CAPTCHA Friendbot funding |
+| **Testnet USDC Support** | Any SEP-41 token works; set `ORBITGUARD_TOKEN_ID=CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` |
 
 ---
 
-## One-Command Run (For Judges)
+## Run it in 2 minutes (for judges)
 
 ### Prerequisites
-- **Node.js `>= 22.18`** (tested on Node `26.14.0` / npm `11.21.3`)
-- **Rust (`stable` + `wasm32v1-none`)** & **Stellar CLI `30.x`** (only needed if deploying a fresh vault or rebuilding the contract)
+- **Node.js `>= 22.18`** (uses native TypeScript execution and `process.loadEnvFile`; tested on Node `26.14.0` / npm `11.21.3`)
+- **Rust (`stable` + `wasm32v1-none`)** and **Stellar CLI `30.x`** (used by `setup:testnet` to build and deploy a fresh contract)
 
-### 1. Install, Deploy Fresh Testnet Vault & Launch Everything
+### Start everything
 
 ```bash
 npm install
-npm run setup:testnet   # Funds 4 Testnet accounts via Friendbot, deploys contract, funds vault, sets policy
-npm run dev             # Starts Demo x402 API (:4020) + OrbitGuard Proxy (:4021) + Dashboard (:5173)
+npm run setup:testnet   # Builds WASM, deploys to Testnet, funds vault (25 XLM), provisions 5 XLM agent gas account
+npm run dev             # Starts Demo x402 API (:4020), Proxy (:4021), and Dashboard (:5173)
 ```
 
-Then open **http://127.0.0.1:5173** and click **▶ Run Demo Agent** to watch 5 live Stellar Testnet steps in ~25 seconds:
+Open **http://127.0.0.1:5173** and click **Run Demo Agent**. In ~25 seconds you will watch 5 live Stellar Testnet actions stream into the inspector:
 
-1. `GET /api/market-sentiment` (`2.50 XLM`, approved merchant) → **APPROVED & settled on Stellar Testnet** (`HTTP 200`, verified by `demo-api` via Soroban RPC)
-2. `GET /api/market-sentiment` (`2.50 XLM`, approved merchant) → **APPROVED & settled on Stellar Testnet** (`5.00 / 10.00 XLM` spent in rolling 24h window)
-3. `GET /api/untrusted-scraper` (`2.50 XLM`, unapproved merchant) → **BLOCKED on-chain** (`MerchantNotAllowed #4`)
-4. `GET /api/deep-research` (`6.00 XLM`, exceeds `5.00 XLM` per-tx cap) → **BLOCKED on-chain** (`MaxPerTxExceeded #5`)
-5. **Kill Switch engaged** (`revoke_agent()` settled on Testnet) → retry `/api/market-sentiment` **BLOCKED on-chain** (`AgentRevoked #3`)
+1. `GET /api/market-sentiment` (`2.50 XLM`, approved merchant): settled on Stellar Testnet via Fee-Bump transaction, verified cryptographically by `demo-api`, returns HTTP `200`.
+2. `GET /api/market-sentiment` (`2.50 XLM`, approved merchant): second live Testnet settlement; 24h budget bar updates in real time.
+3. `GET /api/untrusted-scraper` (`2.50 XLM`, unapproved merchant): blocked on-chain in ~120ms (`MERCHANT_NOT_ALLOWED #4`), zero tokens moved.
+4. `GET /api/deep-research` (`6.00 XLM`, exceeds `5.00 XLM` per-tx cap): blocked on-chain in ~120ms (`MAX_PER_TX_EXCEEDED #5`).
+5. **Kill Switch engaged** (`revoke_agent()` confirmed on Testnet): retrying `/api/market-sentiment` immediately fails on-chain (`AGENT_REVOKED #3`).
 
 ---
 
 ## Architecture
 
 ```text
-┌───────────────────┐     HTTP 402 + terms     ┌──────────────────────────────┐
-│  AI Agent / Demo  │ ◄──────────────────────► │  packages/demo-api (:4020)   │
-│  (uses drop-in    │  retries w/ X-PAYMENT    │  Verifies txHash on Soroban  │
-│  orbitGuardFetch) │                          │  RPC before serving data     │
-└────────┬──────────┘                          └──────────────────────────────┘
-         │ signs pay() with restricted Agent key ONLY
-         ▼
-┌──────────────────────────────┐     SSE live feed + Owner Controls     ┌──────────────────────────────┐
-│  packages/proxy (:4021)      │ ◄────────────────────────────────────► │  apps/dashboard (:5173)      │
-│  x402 SDK + Telemetry Server │                                        │  Kill Switch, Allowlist,     │
-└────────┬─────────────────────┘                                        │  Budget Gauge & Tx Inspector │
-         │ Soroban RPC (Protocol 30)                                    └──────────────────────────────┘
-         ▼
-┌──────────────────────────────────────────────────────────┐
-│  contracts/orbitguard (Soroban Rust Vault & Policy)      │
-│  • Atomic __constructor(owner, token)                    │
-│  • Checks-Effects-Interactions on pay()                  │
-│  • O(1) 24-bucket rolling spend window                   │
-│  • Typed OrbitGuardError (#1-#9) + #[contractevent]s     │
-└──────────────────────────────────────────────────────────┘
++-----------------------+     HTTP 402 + nonce     +----------------------------------+
+|  AI Agent / Demo /    | <----------------------> |  packages/demo-api (:4020)       |
+|  MCP Client           |  retries w/ X-PAYMENT    |  Decodes PaymentApproved XDR     |
+|  (Agent key ONLY)     |                          |  events + nonce via Soroban RPC  |
++-----------+-----------+                          +----------------------------------+
+            | signs pay() with restricted Agent key
+            v
++-----------------------------------+    SSE + Bearer Auth    +-----------------------------------+
+|  packages/proxy (:4021)           | <---------------------> |  apps/dashboard (:5173)           |
+|  SDK, Fee-Bump Sponsor, SSE Feed  |    (Vite dev proxy)     |  Budget Gauge, Kill Switch,       |
++-----------+-----------------------+                         |  Allowlist & Live Event Filter    |
+            | Soroban RPC (Protocol 30)                       +-----------------------------------+
+            v
++-------------------------------------------------------------------------+
+|  contracts/orbitguard (Soroban Rust Vault & Policy Contract)            |
+|  - Atomic __constructor(owner, token)                                   |
+|  - Checks-Effects-Interactions on pay() + token.try_transfer()          |
+|  - 25-bucket conservative rolling >= 24h spend window                   |
+|  - Typed OrbitGuardError (#1-#11) + Protocol 30 #[contractevent]s       |
++-------------------------------------------------------------------------+
 ```
 
-### Monorepo Layout
+### Monorepo map
 
-- `contracts/orbitguard/` — Soroban Rust Vault & Policy smart contract (`soroban-sdk = "30"`)
-  - `src/lib.rs` — Vault treasury, policy guardrails, rolling 24h spend window, and `pay()` execution
-  - `src/types.rs` — Storage keys, policies, hourly buckets, receipts, and typed `OrbitGuardError` codes
-  - `src/events.rs` — Protocol 30 `#[contractevent]` definitions (`PaymentApproved`, `PolicyUpdated`, `AgentRevoked`, etc.)
-  - `src/test.rs` — 8 host-side unit tests covering auth, rolling window expiry, allowlists, Kill Switch, and XDR event emission
-- `packages/proxy/` — `@orbitguard/proxy`: reusable `createOrbitGuardFetch()` x402 wrapper, typed `@stellar/stellar-sdk` client, and local Control/SSE Telemetry API
-- `packages/demo-api/` — `@orbitguard/demo-api`: zero-dependency paid x402 API server with real Stellar Testnet RPC payment verification & replay protection
-- `apps/dashboard/` — `@orbitguard/dashboard`: React 19 + Vite 8 Control & Inspector UI
-- `scripts/testnet-setup.mjs` — Automated Friendbot + contract deploy + vault funding + policy setup
-- `scripts/dev.mjs` — Zero-dependency one-command multi-service launcher
+- `contracts/orbitguard/src/lib.rs` — `OrbitGuardVault` contract (treasury, policies, `update_limits`, Kill Switch, rolling window, `pay`, pure read views).
+- `contracts/orbitguard/src/types.rs` & `events.rs` — Storage keys, policies, receipts, typed errors `#1` to `#11`, and Protocol 30 events (`PaymentApproved`, `MerchantAllowed`, `MerchantRemoved`, `AgentRevoked`, `AgentReactivated`, `PolicyUpdated`).
+- `contracts/orbitguard/src/test.rs` — 9 Rust unit tests pinning exact `env.auths()` principals, 23h boundary attack prevention, atomic `update_limits`, 128-byte `resource_id` cap, 64-merchant cap, and multi-agent isolation.
+- `packages/demo-api/src/index.ts` — Paid x402 API server issuing 5-minute single-use nonces and verifying `PaymentApproved` XDR contract events directly against Soroban RPC.
+- `packages/proxy/src/index.ts`, `fetch.ts`, `stellar.ts`, `errors.ts` — Side-effect-free agent SDK (`AgentStellarClient`, `createOrbitGuardFetch`).
+- `packages/proxy/src/server.ts` — Hardened local control server, Fee-Bump sponsor, SSE telemetry stream, and 5-step demo orchestrator.
+- `packages/proxy/src/mcp.ts` — Standalone zero-dependency MCP stdio server for AI agents.
+- `apps/dashboard/` — React 19 + Vite 8 Control and Inspector UI.
+- `scripts/testnet-setup.mjs` & `scripts/dev.mjs` — Automated Testnet deployer and least-privilege multi-service launcher.
 
 ---
 
-## Contract Build & Tests
-
-```bash
-npm run contract:test    # Runs 8 Soroban Rust unit tests (cargo test)
-npm run contract:build   # Compiles Protocol 30 WASM (stellar contract build)
-npm run typecheck        # Typechecks all TypeScript workspaces
-npm run build            # Builds production dashboard bundle
-```
-
----
-
-## Using the Drop-In x402 SDK in Any AI Agent
+## Using the TypeScript SDK in any AI agent
 
 ```ts
 import { AgentStellarClient, createOrbitGuardFetch } from "@orbitguard/proxy";
 
-// Agent SDK holds ONLY `agentSecretKey` — never receives `OWNER_SECRET_KEY`
+// Holds ONLY agentSecretKey. Never sees OWNER_SECRET_KEY.
 const guardedFetch = createOrbitGuardFetch({
   stellar: new AgentStellarClient({
     contractId,
@@ -122,27 +118,20 @@ const guardedFetch = createOrbitGuardFetch({
   onEvent: (auditEvent) => console.log(auditEvent),
 });
 
-// Transparently validates 402 terms -> OrbitGuardVault.pay() -> X-PAYMENT retry
+// Validates HTTP 402 terms -> settles via OrbitGuardVault.pay() -> retries with X-PAYMENT
 const { response, auditEvent } = await guardedFetch("http://127.0.0.1:4020/api/market-sentiment");
 ```
 
 ---
 
-## Using the OrbitGuard MCP Server (Claude Desktop / Cursor / T3 Code)
+## Using the OrbitGuard MCP server (Claude Desktop / Cursor / T3 Code)
 
-OrbitGuard ships with a zero-dependency **Model Context Protocol (MCP)** stdio server ([packages/proxy/src/mcp.ts](packages/proxy/src/mcp.ts)) that holds **only** `AGENT_SECRET_KEY` (it explicitly deletes `OWNER_SECRET_KEY` and exposes no owner controls).
+OrbitGuard includes a zero-dependency Model Context Protocol (MCP) stdio server (`packages/proxy/src/mcp.ts`) that deletes `OWNER_SECRET_KEY` on startup and exposes only restricted agent tools:
 
-### Exposed MCP Tools
-- `orbitguard_budget_status` — Live on-chain vault balance, limits, rolling 24h spend, allowlist, and Kill Switch status (free read-only simulation).
-- `orbitguard_check_payment` — Pure dry-run `can_pay(agent, merchant, amount)` returning allow/block + exact Soroban guardrail code before paying.
-- `orbitguard_paid_fetch` — Policy-guarded HTTP `fetch` that intercepts HTTP `402`, settles on Stellar via `OrbitGuardVault.pay()`, retries with `X-PAYMENT`, and returns the API payload + Stellar Expert tx link (or block reason).
+- `orbitguard_budget_status` — Free read-only snapshot of vault balance, limits, rolling 24h spend, allowlist, and Kill Switch status.
+- `orbitguard_check_payment` — Free dry-run `can_pay(agent, merchant, amount)` returning allow/block and the exact Soroban guardrail code.
+- `orbitguard_paid_fetch` — Policy-guarded `http`/`https` fetch with optional per-call `maxAmount` cap that settles HTTP `402` via Stellar and returns the API data plus Stellar Expert link.
 
-### Run Standalone
-```bash
-npm run mcp
-```
-
-### MCP Client Config Example
 ```json
 {
   "mcpServers": {
@@ -160,10 +149,24 @@ npm run mcp
 
 ---
 
-## Security Architecture
+## Security hardening highlights
 
-- **Strict key isolation:** `@orbitguard/proxy`'s public SDK entrypoint (`AgentStellarClient` + `createOrbitGuardFetch`) is side-effect-free and requires *only* `agentSecretKey` — it never loads `.env` or touches `OWNER_SECRET_KEY`. `scripts/dev.mjs` strips secret keys from `demo-api` and `dashboard`.
-- **Minimal agent gas wallet + Stellar Fee-Bump sponsorship:** `scripts/testnet-setup.mjs` provisions the Agent account via Owner `createAccount(5 XLM)` rather than Friendbot-funding it with 10,000 unguarded XLM, and `packages/proxy/src/server.ts` sponsors outer gas via Stellar **Fee-Bump Transactions** (`TransactionBuilder.buildFeeBumpTransaction`) without ever signing inner Soroban auth entries.
-- **Cryptographic x402 verification:** `packages/demo-api` issues single-use challenge nonces and decodes `PaymentApproved` XDR contract events emitted specifically by `ORBITGUARD_CONTRACT_ID` (verifying merchant, amount, nonce, freshness, and atomic case-normalized replay protection).
-- **Hardened local control plane:** `packages/proxy/src/server.ts` enforces Host/Origin allowlists, zero wildcard CORS, `Content-Type: application/json`, 16 KB body limits, SSE client caps, and an ephemeral per-session Bearer token injected automatically by Vite's same-origin proxy.
-- **On-chain contract safety:** Conservative 25-bucket rolling >= 24h window, atomic `update_limits()` (cannot overwrite Kill Switch or allowlist), `resource_id <= 128 B`, pure read-only views, and `chmod 0600` `.env` backups.
+OrbitGuard underwent a multi-model adversarial security audit and live end-to-end verification:
+
+- **Strict key isolation:** The public `@orbitguard/proxy` SDK and `mcp.ts` never import `OwnerStellarClient` or read `OWNER_SECRET_KEY`. `scripts/dev.mjs` strips secret keys from `demo-api` and `dashboard`.
+- **No unguarded agent fee wallet:** `scripts/testnet-setup.mjs` provisions the Agent account via Owner `createAccount(5 XLM)` rather than Friendbot-funding it with 10,000 unguarded XLM, and `server.ts` sponsors outer gas with Stellar Fee-Bump Transactions without signing inner Soroban auth entries.
+- **Cryptographic x402 verification:** `demo-api` verifies `PaymentApproved` XDR events emitted specifically by `ORBITGUARD_CONTRACT_ID`, checks merchant, amount, 5-minute freshness, and a single-use challenge nonce, and reserves lowercase tx hashes synchronously before awaiting RPC (blocking case-variation and concurrent TOCTOU replays).
+- **Locked-down local control plane:** `server.ts` has zero wildcard CORS, enforces loopback `Host`/`Origin`, `Content-Type: application/json`, 16 KB body caps, SSE client caps, and an ephemeral per-session Bearer token injected automatically by Vite's same-origin proxy.
+- **On-chain contract safety:** Atomic `__constructor`, conservative 25-bucket rolling >= 24h window, atomic `update_limits()`, 128-byte `resource_id` limit, pure read-only views, and `chmod 0600` `.env` handling.
+
+---
+
+## Build and test commands
+
+```bash
+npm run contract:test    # 9 Soroban Rust unit tests (cargo test)
+npm run contract:build   # Protocol 30 optimized WASM (stellar contract build)
+npm run typecheck        # TypeScript 7 strict check across all 3 workspaces
+npm run build            # Vite 8 production dashboard build
+npm run mcp              # Run standalone agent-only MCP stdio server
+```
