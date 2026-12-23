@@ -194,11 +194,18 @@ function validateHostAndOrigin(req: IncomingMessage): void {
 
   const origin = req.headers.origin;
   if (origin) {
-    const allowedOrigins = new Set([
-      `http://127.0.0.1:${config.dashboardPort}`,
-      `http://localhost:${config.dashboardPort}`,
-    ]);
-    if (!allowedOrigins.has(origin)) {
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(origin);
+    } catch {
+      throw new HttpError(403, "Forbidden Origin header");
+    }
+    const isLoopback =
+      parsedOrigin.protocol === "http:" &&
+      (parsedOrigin.hostname === "127.0.0.1" ||
+        parsedOrigin.hostname === "localhost" ||
+        parsedOrigin.hostname === "[::1]");
+    if (!isLoopback) {
       throw new HttpError(403, "Forbidden Origin header");
     }
   }
