@@ -1,6 +1,7 @@
 {
   "name": "orbitguard",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "OrbitGuard — Agent Spend Firewall + Live Inspector on Stellar (Protocol 30)",
   "workspaces": [
